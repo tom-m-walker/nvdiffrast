@@ -166,6 +166,159 @@ std::tuple<torch::Tensor, torch::Tensor> rasterize_fwd_cuda(RasterizeCRStateWrap
 }
 
 //------------------------------------------------------------------------
+// Batched depth peeling - simple C++ loop version (no CUDA post-processing)
+
+std::vector<std::tuple<torch::Tensor, torch::Tensor>> rasterize_all_layers_simple(
+    RasterizeCRStateWrapper& stateWrapper,
+    torch::Tensor pos,
+    torch::Tensor tri,
+    std::tuple<int, int> resolution,
+    int max_layers,
+    torch::Tensor ranges,
+    bool grad_db)
+{
+    const at::cuda::OptionalCUDAGuard device_guard(device_of(pos));
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+    CR::CudaRaster* cr = stateWrapper.cr;
+
+    // Input validation (same as rasterize_fwd_cuda)
+    NVDR_CHECK_DEVICE(pos, tri);
+    NVDR_CHECK_CPU(ranges);
+    NVDR_CHECK_CONTIGUOUS(pos, tri, ranges);
+    NVDR_CHECK_F32(pos);
+    NVDR_CHECK_I32(tri, ranges);
+    NVDR_CHECK(pos.get_device() == stateWrapper.cudaDeviceIdx,
+               "CudaRaster context must reside on same device as input tensors");
+
+    // Determine instance mode and check input dimensions
+    bool instance_mode = pos.sizes().size() > 2;
+    if (instance_mode)
+        NVDR_CHECK(pos.sizes().size() == 3 && pos.size(0) > 0 && pos.size(1) > 0 && pos.size(2) == 4,
+                   "instance mode - pos must have shape [>0, >0, 4]");
+    else
+    {
+        NVDR_CHECK(pos.sizes().size() == 2 && pos.size(0) > 0 && pos.size(1) == 4,
+                   "range mode - pos must have shape [>0, 4]");
+        NVDR_CHECK(ranges.sizes().size() == 2 && ranges.size(0) > 0 && ranges.size(1) == 2,
+                   "range mode - ranges must have shape [>0, 2]");
+    }
+    NVDR_CHECK(tri.sizes().size() == 2 && tri.size(0) > 0 && tri.size(1) == 3,
+               "tri must have shape [>0, 3]");
+
+    // Get output shape
+    int height_out = std::get<0>(resolution);
+    int width_out = std::get<1>(resolution);
+    int depth = instance_mode ? pos.size(0) : ranges.size(0);
+    NVDR_CHECK(height_out > 0 && width_out > 0, "resolution must be [>0, >0]");
+    NVDR_CHECK(max_layers > 0 && max_layers <= 512, "max_layers must be in range [1, 512]");
+
+    // Round internal resolution up to tile size
+    int height = (height_out + CR_TILE_SIZE - 1) & (-CR_TILE_SIZE);
+    int width = (width_out + CR_TILE_SIZE - 1) & (-CR_TILE_SIZE);
+
+    // Get position and triangle buffer sizes
+    int posCount = instance_mode ? pos.size(1) : pos.size(0);
+    int triCount = tri.size(0);
+
+    // Set up CudaRaster buffers (shared across all layers)
+    const float* posPtr = pos.data_ptr<float>();
+    const int32_t* rangesPtr = instance_mode ? 0 : ranges.data_ptr<int32_t>();
+    const int32_t* triPtr = tri.data_ptr<int32_t>();
+    cr->setVertexBuffer((void*)posPtr, posCount);
+    cr->setIndexBuffer((void*)triPtr, triCount);
+    cr->setBufferSize(width_out, height_out, depth);
+
+    // Determine viewport tiling (shared across all layers)
+    int tileCountX = (width + CR_MAXVIEWPORT_SIZE - 1) / CR_MAXVIEWPORT_SIZE;
+    int tileCountY = (height + CR_MAXVIEWPORT_SIZE - 1) / CR_MAXVIEWPORT_SIZE;
+    int tileSizeX = ((width + tileCountX - 1) / tileCountX + CR_TILE_SIZE - 1) & (-CR_TILE_SIZE);
+    int tileSizeY = ((height + tileCountY - 1) / tileCountY + CR_TILE_SIZE - 1) & (-CR_TILE_SIZE);
+    TORCH_CHECK(tileCountX > 0 && tileCountY > 0 && tileSizeX > 0 && tileSizeY > 0,
+                "internal error in tile size calculation: count or size is zero");
+    TORCH_CHECK(tileSizeX <= CR_MAXVIEWPORT_SIZE && tileSizeY <= CR_MAXVIEWPORT_SIZE,
+                "internal error in tile size calculation: tile larger than allowed");
+    TORCH_CHECK((tileSizeX & (CR_TILE_SIZE - 1)) == 0 && (tileSizeY & (CR_TILE_SIZE - 1)) == 0,
+                "internal error in tile size calculation: tile not divisible by ", CR_TILE_SIZE);
+    TORCH_CHECK(tileCountX * tileSizeX >= width && tileCountY * tileSizeY >= height,
+                "internal error in tile size calculation: tiles do not cover viewport");
+
+    // Result vector
+    std::vector<std::tuple<torch::Tensor, torch::Tensor>> results;
+    results.reserve(max_layers);
+
+    torch::TensorOptions opts = torch::TensorOptions().dtype(torch::kFloat32).device(torch::kCUDA);
+
+    // ===== MAIN LOOP: Rasterize all layers in C++ =====
+    for (int layer = 0; layer < max_layers; layer++)
+    {
+        // Enable depth peeling for layers > 0
+        bool enablePeel = (layer > 0);
+        cr->setRenderModeFlags(enablePeel ? CR::CudaRaster::RenderModeFlag_EnableDepthPeeling : 0);
+        if (enablePeel)
+            cr->swapDepthAndPeel();
+
+        // Rasterize this layer in tiles
+        for (int tileY = 0; tileY < tileCountY; tileY++)
+        for (int tileX = 0; tileX < tileCountX; tileX++)
+        {
+            int offsetX = tileX * tileSizeX;
+            int offsetY = tileY * tileSizeY;
+            int sizeX = (width_out - offsetX) < tileSizeX ? (width_out - offsetX) : tileSizeX;
+            int sizeY = (height_out - offsetY) < tileSizeY ? (height_out - offsetY) : tileSizeY;
+            cr->setViewport(sizeX, sizeY, offsetX, offsetY);
+            cr->deferredClear(0u);
+
+            bool success = cr->drawTriangles(rangesPtr, enablePeel && (tileCountX == 1 && tileCountY == 1), stream);
+            NVDR_CHECK(success, "subtriangle count overflow");
+        }
+
+        // Allocate output tensors for this layer
+        torch::Tensor out = torch::empty({depth, height_out, width_out, 4}, opts);
+        torch::Tensor out_db = grad_db ? torch::empty({depth, height_out, width_out, 4}, opts) : torch::empty({0}, opts);
+
+        // Run pixel shader for this layer
+        RasterizeCudaFwdShaderParams p;
+        p.pos = posPtr;
+        p.tri = triPtr;
+        p.in_idx = (const int*)cr->getColorBuffer();
+        p.out = out.data_ptr<float>();
+        p.out_db = grad_db ? out_db.data_ptr<float>() : nullptr;
+        p.numTriangles = triCount;
+        p.numVertices = posCount;
+        p.width_in = width;
+        p.height_in = height;
+        p.width_out = width_out;
+        p.height_out = height_out;
+        p.depth = depth;
+        p.instance_mode = instance_mode ? 1 : 0;
+        p.xs = 2.f / (float)width_out;
+        p.xo = 1.f / (float)width_out - 1.f;
+        p.ys = 2.f / (float)height_out;
+        p.yo = 1.f / (float)height_out - 1.f;
+
+        // Verify alignment
+        NVDR_CHECK(!((uintptr_t)p.pos & 15), "pos input tensor not aligned to float4");
+        NVDR_CHECK(!((uintptr_t)p.out & 15), "out output tensor not aligned to float4");
+        if (grad_db)
+            NVDR_CHECK(!((uintptr_t)p.out_db & 15), "out_db output tensor not aligned to float4");
+
+        // Launch CUDA kernel
+        dim3 blockSize = getLaunchBlockSize(RAST_CUDA_FWD_SHADER_KERNEL_BLOCK_WIDTH,
+                                           RAST_CUDA_FWD_SHADER_KERNEL_BLOCK_HEIGHT,
+                                           p.width_out, p.height_out);
+        dim3 gridSize = getLaunchGridSize(blockSize, p.width_out, p.height_out, p.depth);
+
+        void* args[] = {&p};
+        NVDR_CHECK_CUDA_ERROR(cudaLaunchKernel((void*)RasterizeCudaFwdShaderKernel, gridSize, blockSize, args, 0, stream));
+
+        // Store result
+        results.push_back(std::make_tuple(out, out_db));
+    }
+
+    return results;
+}
+
+//------------------------------------------------------------------------
 // Gradient op.
 
 torch::Tensor rasterize_grad_db(torch::Tensor pos, torch::Tensor tri, torch::Tensor out, torch::Tensor dy, torch::Tensor ddb)
